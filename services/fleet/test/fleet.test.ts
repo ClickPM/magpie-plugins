@@ -128,7 +128,7 @@ describe("magpie-fleet security hardening", () => {
     }
   });
 
-  test("device add scopes MCP keys to ['magpie'] and revoke deletes only recorded key IDs", async () => {
+  test("device add leaves mcp list open by default (or applies explicit mcpServers) and revoke deletes only recorded key IDs", async () => {
     // Pre-existing user-created key sharing the "<device>/" prefix
     magpieKeys.set("user-manual-key", { id: "user-manual-key", name: "laptop/personal" });
 
@@ -154,9 +154,23 @@ describe("magpie-fleet security hardening", () => {
       const claudeKey = [...magpieKeys.values()].find((k) => k.name === "laptop/claude");
       const zedKey = [...magpieKeys.values()].find((k) => k.name === "laptop/zed");
       expect(claudeKey?.models).toEqual(["-"]);
-      expect(claudeKey?.mcp).toEqual(["magpie"]);
+      expect(claudeKey?.mcp).toBeUndefined();
       expect(zedKey?.models).toEqual(["-"]);
-      expect(zedKey?.mcp).toEqual(["magpie"]);
+      expect(zedKey?.mcp).toBeUndefined();
+
+      const scopedRes = await app.handleRequest(
+        new Request("http://localhost/api/admin/devices", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "scoped", agents: ["claude"], mcpServers: ["github", "fs/read"] }),
+        }),
+        true,
+        true,
+      );
+      expect(scopedRes.status).toBe(201);
+      const scopedKey = [...magpieKeys.values()].find((k) => k.name === "scoped/claude");
+      expect(scopedKey?.models).toEqual(["-"]);
+      expect(scopedKey?.mcp).toEqual(["github", "fs/read"]);
 
       const revokeRes = await app.handleRequest(
         new Request("http://localhost/api/admin/devices/laptop", { method: "DELETE" }),

@@ -55,7 +55,7 @@ export class MagpieAdminClient {
     return Array.isArray(data?.keys) ? data.keys : [];
   }
 
-  async createMcpOnlyKey(name: string): Promise<{ id: string; secret: string }> {
+  async createMcpOnlyKey(name: string, mcpServers: string[] = []): Promise<{ id: string; secret: string }> {
     const beforeIds = new Set((await this.listKeys()).map((k) => k.id));
     const added = await this.request<{ keys?: MagpieGatewayKey[]; secret?: string }>(
       "POST",
@@ -74,12 +74,16 @@ export class MagpieAdminClient {
       throw new Error(`Magpie admin add-key for ${name} did not include created key ID`);
     }
     // "-" is magpie's access.NoModels sentinel: restricts the key to MCP servers only.
+    // Leave MCP allow-list unset by default so the hub exposes all Library servers;
+    // restrict to explicit Library server names / <server>/<tool> entries when provided.
     try {
       await this.request("POST", "/gateway-keys/models-key", {
         key: created.id,
         models: ["-"],
       });
-      await this.restrictToMcpServer(created.id, "magpie");
+      if (mcpServers.length > 0) {
+        await this.restrictToMcpServers(created.id, mcpServers);
+      }
     } catch (err) {
       await this.removeKey(created.id).catch(() => {});
       throw err;
@@ -87,11 +91,13 @@ export class MagpieAdminClient {
     return { id: created.id, secret };
   }
 
-  async restrictToMcpServer(id: string, serverName: string): Promise<void> {
-    if (!id || !serverName) throw new Error("restrictToMcpServer requires a key id and server name");
+  async restrictToMcpServers(id: string, servers: string[]): Promise<void> {
+    if (!id || servers.length === 0) {
+      throw new Error("restrictToMcpServers requires a key id and at least one Library server entry");
+    }
     await this.request("POST", "/gateway-keys/mcp-key", {
       key: id,
-      mcp: [serverName],
+      mcp: servers,
     });
   }
 

@@ -16,6 +16,26 @@ export const DEFAULT_AGENTS = [
 
 export const DEVICE_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 export const AGENT_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+export const MCP_SERVER_ENTRY_RE = /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)?$/;
+
+export function parseMcpServers(input: string | string[] | undefined): string[] {
+  const rawList = Array.isArray(input)
+    ? input
+    : typeof input === "string"
+      ? input.split(",")
+      : [];
+  const out: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim();
+    if (!clean) continue;
+    if (!MCP_SERVER_ENTRY_RE.test(clean)) {
+      throw new Error(`Invalid MCP allow-list entry: ${clean}`);
+    }
+    if (!out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
 
 export interface FleetConfig {
   port: number;
@@ -26,6 +46,7 @@ export interface FleetConfig {
   fleetPublicUrl: string;
   magpieLocalUrl: string;
   magpiePublicUrl: string;
+  mcpServers: string[];
   tlsCertFile?: string;
   tlsKeyFile?: string;
   adminKeyFile: string;
@@ -54,6 +75,7 @@ export function loadConfig(): FleetConfig {
     fleetPublicUrl: (process.env.FLEET_PUBLIC_URL || `http://127.0.0.1:${port}`).replace(/\/+$/, ""),
     magpieLocalUrl: (process.env.MAGPIE_LOCAL_URL || "http://127.0.0.1:3425").replace(/\/+$/, ""),
     magpiePublicUrl: (process.env.MAGPIE_PUBLIC_URL || "http://127.0.0.1:3425").replace(/\/+$/, ""),
+    mcpServers: parseMcpServers(process.env.FLEET_MCP_SERVERS),
     tlsCertFile: process.env.FLEET_TLS_CERT_FILE || undefined,
     tlsKeyFile: process.env.FLEET_TLS_KEY_FILE || undefined,
     adminKeyFile: process.env.MAGPIE_ADMIN_KEY_FILE || path.join(defaultHome, "magpie-admin-key"),
