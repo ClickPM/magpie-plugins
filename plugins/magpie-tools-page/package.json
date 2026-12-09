@@ -1,0 +1,22 @@
+{
+  "name": "magpie-tools-page",
+  "version": "0.1.0",
+  "description": "Control panel plugin for the magpie-tools MCP sidecar (web-search, image-gen, gemini-api, skills)",
+  "type": "module",
+  "main": "./index.mjs",
+  "keywords": ["magpie-page"],
+  "magpie": {
+    "page": {
+      "title": "MCP Tools",
+      "titles": {
+        "zh": "MCP 工具箱",
+        "zh-TW": "MCP 工具箱"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3432
+      }
+    }
+  }
+}

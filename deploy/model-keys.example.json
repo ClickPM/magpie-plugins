@@ -1,0 +1,9 @@
+{
+  "base": "https://your-remote-magpie-gateway.example.com",
+  "reader": "optional-readonly-usage-key-for-model-ledger",
+  "defaultKey": "optional-server-key-for-codex-search-and-image-gen",
+  "devices": {
+    "laptop": "device-model-gateway-key-1",
+    "workstation": "device-model-gateway-key-2"
+  }
+}

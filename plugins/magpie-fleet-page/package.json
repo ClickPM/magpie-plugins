@@ -1,0 +1,22 @@
+{
+  "name": "magpie-fleet-page",
+  "version": "0.1.0",
+  "description": "Device sync and dual-source request stats board plugin for Magpie",
+  "type": "module",
+  "main": "./index.mjs",
+  "keywords": ["magpie-page"],
+  "magpie": {
+    "page": {
+      "title": "Fleet",
+      "titles": {
+        "zh": "设备同步",
+        "zh-TW": "設備同步"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3431
+      }
+    }
+  }
+}
