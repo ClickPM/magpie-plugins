@@ -39,6 +39,9 @@ import * as tier2Agy from "../src/search/tier2-agy.ts";
 import { buildPerplexityPayload, parsePerplexityResponse } from "../src/search/tier3-perplexity.ts";
 import {
   buildCliArgs,
+  createGeminiApiServerDef,
+  GEMINI_API_VERSION,
+  getGeminiApiStatus,
   insertFlagsBeforeDoubleDash,
   pickGeminiKey,
   resetGeminiKeyPool,
@@ -677,8 +680,31 @@ describe("gemini-api", () => {
     expect(extra).toEqual(expect.arrayContaining(["--mime-type", "text/plain", "--previous-interaction-id", "int-1"]));
   });
 
-  test("buildCliArgs: image / tts / music / video / analyze / transcribe", () => {
+  test("buildCliArgs: image / tts / music / video / analyze / decide / transcribe", () => {
     expect(buildCliArgs("image", { prompt: "p" }, "").argv[0]).toBe("image");
+    const imgNb3 = buildCliArgs("image", {
+      prompt: "sticker",
+      background: "transparent",
+      image_size: "1800x1350",
+      input_resolution: "high",
+      mask: "files/mask1",
+      search: "web,image",
+      stdin_text: "extra context",
+      task: "svg_layering",
+      thinking_level: "medium",
+    }, "").argv;
+    expect(imgNb3).toEqual(expect.arrayContaining([
+      "image",
+      "--background", "transparent",
+      "--image-size", "1800x1350",
+      "--input-resolution", "high",
+      "--mask", "files/mask1",
+      "--search", "web,image",
+      "--stdin",
+      "--task", "svg_layering",
+      "--thinking-level", "medium",
+      "--", "sticker",
+    ]));
     const tts = buildCliArgs("tts", { text: "hello", voice: "Kore", style: "cheerful" }, "").argv;
     expect(tts).toEqual(expect.arrayContaining(["tts", "hello", "--voice", "Kore", "--style", "cheerful"]));
     expect(buildCliArgs("music", { prompt: "lofi" }, "").argv).toContain("music");
@@ -686,6 +712,17 @@ describe("gemini-api", () => {
     expect(video).toContain("--async");
     const analyze = buildCliArgs("analyze", { question: "q", mime_type: "image/png" }, "").argv;
     expect(analyze).toEqual(expect.arrayContaining(["analyze", "q", "--mime-type", "image/png"]));
+    const decide = buildCliArgs("decide", {
+      question: "Is a package visible?",
+      inputs: ["files/img1"],
+      stdin_text: "note",
+      output_format: "json",
+      jq: ".decisions",
+    }, "").argv;
+    expect(decide).toEqual(expect.arrayContaining([
+      "decide", "-i", "files/img1", "--stdin", "--output-format", "json", "--jq", ".decisions", "--", "Is a package visible?",
+    ]));
+    expect(() => buildCliArgs("decide", { inputs: ["files/a"], body: "@/etc/passwd" }, "")).toThrow(/@file/);
     const transcribe = buildCliArgs("transcribe", { format: "srt", inputs: ["files/x"], no_speakers: true, no_timestamps: true }, "").argv;
     expect(transcribe).toEqual(expect.arrayContaining(["transcribe", "--format", "srt", "--no-speakers", "--no-timestamps"]));
   });
@@ -887,7 +924,7 @@ describe("ui api access control", () => {
     expect(names).toEqual(expect.arrayContaining(["web_search", "perplexity_search", "web_fetch", "search_status"]));
   });
 
-  test("gemini-api tools/list exposes all 12 tools", async () => {
+  test("gemini-api tools/list exposes all 13 tools including decide", async () => {
     const req = new Request("http://127.0.0.1:3432/mcp/gemini-api", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer test-mcp-token-0123456789abcdef" },
@@ -895,7 +932,8 @@ describe("ui api access control", () => {
     });
     const res = await handleRequest(req, true);
     const body = await res.json() as any;
-    expect(body.result.tools).toHaveLength(12);
+    expect(body.result.tools).toHaveLength(13);
+    expect(body.result.tools.map((t: any) => t.name)).toContain("decide");
   });
 
   test("Mcp-Session-Id request header is preserved in response", async () => {
@@ -1054,6 +1092,22 @@ describe("gemini-api keyless offline behavior", () => {
     ]));
     const transcribe = buildCliArgs("transcribe", { inputs: ["files/x"], mime_type: "audio/mpeg" }, "").argv;
     expect(transcribe).toEqual(expect.arrayContaining(["--mime-type", "audio/mpeg"]));
+  });
+
+  test("gemini-api image mask rejects local host paths before running CLI and status reports targetVersion", async () => {
+    expect(getGeminiApiStatus(tmpDir).targetVersion).toBe(GEMINI_API_VERSION);
+    expect(GEMINI_API_VERSION).toBe("v0.7.0");
+    const fakeBinDir = path.join(tmpDir, "bin");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    const fakeBin = path.join(fakeBinDir, "gemini-api");
+    fs.writeFileSync(fakeBin, "#!/bin/sh\necho should-not-run\n", { mode: 0o755 });
+    try {
+      const def = createGeminiApiServerDef(tmpDir);
+      await expect(def.handlers.image({ prompt: "edit", mask: "/etc/passwd", dry_run: true }))
+        .rejects.toThrow(/not allowed/);
+    } finally {
+      try { fs.unlinkSync(fakeBin); } catch {}
+    }
   });
 });
 

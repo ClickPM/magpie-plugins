@@ -293,7 +293,7 @@
   function renderGeminiSettings() {
     const g = state.config.geminiApi;
     const st = state.geminiApi || {};
-    const caps = ["generate", "image", "tts", "music", "video", "analyze", "transcribe", "agent", "files", "models", "voices", "manage"];
+    const caps = ["generate", "image", "tts", "music", "video", "analyze", "decide", "transcribe", "agent", "files", "models", "voices", "manage"];
     const keyRows = (g.keyPreviews || []).map((p, i) => `<span class="pill ok mono">#${i + 1} ${esc(p)}</span>`).join(" ");
     $("gemini-settings").innerHTML = `
       <div class="tier-card">
@@ -302,7 +302,7 @@
           ${st.binaryInstalled ? `<span class="pill ok mono">v${esc(st.version || "?")}</span>` : `<span class="pill warn">not installed</span>`}
         </div>
         <div class="btn-row">
-          <button type="button" class="btn sm" id="gemini-install-btn">${st.binaryInstalled ? "Reinstall" : "Install"} v0.6.0</button>
+          <button type="button" class="btn sm" id="gemini-install-btn">${st.binaryInstalled ? "Reinstall" : "Install"} ${esc(st.targetVersion || "v0.7.0")}</button>
           <button type="button" class="btn sm" id="gemini-test-btn">Test (models list)</button>
         </div>
         <div class="field-grid">

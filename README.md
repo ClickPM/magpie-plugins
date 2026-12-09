@@ -3,7 +3,7 @@
 面向 [Magpie](https://usemagpie.ai) 的自研 Web UI 页面插件、零依赖 Bun 边车服务与跨平台客户端同步工具集。包含两套可独立或联合部署的插件模块：
 
 1. **Fleet / 设备同步（`magpie-fleet-page` + `magpie-fleet` + `cli`）**：在 Magpie 侧边栏提供多设备 × 多 Agent 配置同步矩阵、同步审计历史与双源调用统计（本地 MCP Hub + 远端模型网关），配套跨平台客户端 CLI 一键原子同步 9 种 AI 编程客户端配置。
-2. **MCP 工具箱 / MCP Tools（`magpie-tools-page` + `magpie-tools`）**：在 Magpie 侧边栏提供可视化控制面板，并通过 Streamable HTTP 暴露 4 个自托管 MCP Server（`web-search` 四梯队联网搜索、`image-gen` 图像生成与编辑、`gemini-api` 官方 CLI 12 能力封装、`skills` MCP 使用手册热更新分发）。
+2. **MCP 工具箱 / MCP Tools（`magpie-tools-page` + `magpie-tools`）**：在 Magpie 侧边栏提供可视化控制面板，并通过 Streamable HTTP 暴露 4 个自托管 MCP Server（`web-search` 四梯队联网搜索、`image-gen` 图像生成与编辑、`gemini-api` 官方 CLI 13 能力封装、`skills` MCP 使用手册热更新分发）。
 
 ---
 
@@ -83,7 +83,7 @@ magpie-plugins/
 |---|---|---|
 | `/mcp/search`（`web-search`） | 4 | `web_search`（四梯队自动故障转移，可在面板拖拽调序与单独开关）、`perplexity_search`（严格 `/search` 端点，支持批量/域名/语言/国家/上下文过滤）、`web_fetch`（免 Key 网页正文 Markdown 提取）、`search_status` |
 | `/mcp/image`（`image-gen`） | 3 | `generate_image`、`edit_image`（支持最多 4 张参考图 URL/Data URI，内置 SSRF 内网地址防护）、`image_status`；返回 MCP 内联图片块 + 1 小时有效 HMAC 签名局域网下载链接（`/files/*`） |
-| `/mcp/gemini-api`（`gemini-api`） | 12 | 封装官方 `google-gemini/gemini-api-cli`（`v0.6.0`）：`generate`、`image`、`tts`、`music`、`video`、`analyze`、`transcribe`、`agent`、`files`、`models`、`voices`、`manage`；内置多 Key 轮询与 401/403/429 自动退避，禁止读取宿主机任意本地文件 |
+| `/mcp/gemini-api`（`gemini-api`） | 13 | 封装官方 `google-gemini/gemini-api-cli`（`v0.7.0`）：`generate`、`image`（含 Nano Banana 3 透明底/遮罩/升采样/SVG 分层/精准像素尺寸）、`tts`、`music`、`video`、`analyze`、`decide`（Decisions API）、`transcribe`、`agent`、`files`、`models`、`voices`、`manage`；内置多 Key 轮询与 401/403/429 自动退避，禁止读取宿主机任意本地文件 |
 | `/mcp/skills`（`skills`） | 3 + SEP-2640 | 经 MCP Hub 向所有 Agent 分发各 MCP Server 的使用手册（`SKILL.md` 与支撑文件）：提供 `list` / `get` / `read` 工具，并前向兼容 `skills/list`、`skills/get`、`resources/read`、`resources/directory/read`；支持通过原子符号链接与 `.generation` 文件实现零重启热更新 |
 
 **`web-search` 四梯队说明（默认优先级，可在控制面板自由调整）：**

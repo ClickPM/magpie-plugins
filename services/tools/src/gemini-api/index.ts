@@ -8,7 +8,7 @@ import type { McpContent, McpServerDef } from "../mcp-http.ts";
 import { storeFile } from "../media-store.ts";
 import { safeFetchPublic, type FetchFn, type LookupFn } from "../safe-fetch.ts";
 
-export const GEMINI_API_VERSION = "v0.6.0";
+export const GEMINI_API_VERSION = "v0.7.0";
 const RELEASE_BASE = "https://github.com/google-gemini/gemini-api-cli/releases/download";
 
 export function geminiApiBinaryPath(dataDir: string): string | null {
@@ -314,11 +314,20 @@ export function buildCliArgs(
       if (model) argv.push("--model", model);
       pushInputs();
       pushIf(argv, "--aspect-ratio", a.aspect_ratio);
+      pushIf(argv, "--background", a.background);
       pushIf(argv, "--image-size", a.image_size);
+      pushIf(argv, "--input-resolution", a.input_resolution);
+      if (typeof a.mask === "string" && a.mask.trim()) {
+        argv.push("--mask", a.mask.trim());
+      }
       pushIf(argv, "--output-mime-type", a.output_mime_type);
       pushIf(argv, "--mime-type", a.mime_type);
       pushIf(argv, "--previous-interaction-id", a.previous_interaction_id);
       pushBool(argv, "--raw-response", a.raw_response);
+      pushIf(argv, "--search", a.search);
+      pushStdin(argv, a);
+      pushIf(argv, "--task", a.task);
+      pushIf(argv, "--thinking-level", a.thinking_level);
       bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
       if (typeof a.prompt === "string" && a.prompt) pushPositional(a.prompt);
@@ -371,6 +380,21 @@ export function buildCliArgs(
       if (typeof a.output_format === "string" && ["pretty", "json", "toon"].includes(a.output_format)) {
         argv.push("--output-format", a.output_format);
       }
+      COMMON_TAIL(argv, a);
+      if (typeof a.question === "string" && a.question) pushPositional(a.question);
+      break;
+    }
+    case "decide": {
+      argv.push("decide");
+      pushInputs();
+      pushIf(argv, "--mime-type", a.mime_type);
+      if (model) argv.push("--model", model);
+      pushStdin(argv, a);
+      if (typeof a.output_format === "string" && ["pretty", "json", "toon"].includes(a.output_format)) {
+        argv.push("--output-format", a.output_format);
+      }
+      pushIf(argv, "--jq", a.jq);
+      bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
       if (typeof a.question === "string" && a.question) pushPositional(a.question);
       break;
@@ -613,6 +637,10 @@ async function executeGeminiCli(
     if (tool === "files" && typeof args.file_input === "string" && args.file_input.trim()) {
       fileInputResolved = await resolveCliInput(args.file_input.trim(), tempDir);
     }
+    let maskInputResolved: string | null = null;
+    if (tool === "image" && typeof args.mask === "string" && args.mask.trim()) {
+      maskInputResolved = await resolveCliInput(args.mask.trim(), tempDir);
+    }
 
     const { argv } = buildCliArgs(tool, args, cfg.geminiApi.defaultModel);
     // Swap raw inputs for resolved temp paths.
@@ -625,10 +653,13 @@ async function executeGeminiCli(
     if (fileInputResolved && typeof args.file_input === "string") {
       inputMap.set(args.file_input.trim(), fileInputResolved);
     }
+    if (maskInputResolved && typeof args.mask === "string") {
+      inputMap.set(args.mask.trim(), maskInputResolved);
+    }
     for (let i = 0; i < argv.length; i++) {
-      if (argv[i] === "-i" && i + 1 < argv.length) {
+      if ((argv[i] === "-i" || argv[i] === "--mask") && i + 1 < argv.length) {
         const raw = argv[i + 1];
-        finalArgv.push("-i", inputMap.get(raw) || raw);
+        finalArgv.push(argv[i], inputMap.get(raw) || raw);
         i++;
       } else if (inputMap.has(argv[i])) {
         // Positional media inputs (e.g. `files upload <path>`) also get swapped
@@ -700,7 +731,7 @@ const MIME_TEXT_BY_EXT: Record<string, string> = {
 
 function mimeForExt(ext: string): string {
   const map: Record<string, string> = {
-    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif",
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", svg: "image/svg+xml",
     wav: "audio/wav", mp3: "audio/mpeg", ogg: "audio/ogg", mp4: "video/mp4",
   };
   return map[ext] || "application/octet-stream";
@@ -757,7 +788,7 @@ async function buildCliResultContent(
       const mime = mimeForExt(ext);
       const rec = storeFile(file, mime, dataDir);
       const size = fs.statSync(file).size;
-      if (mime.startsWith("image/") && size <= INLINE_IMAGE_CAP) {
+      if (mime.startsWith("image/") && mime !== "image/svg+xml" && size <= INLINE_IMAGE_CAP) {
         content.push({ type: "image", data: fs.readFileSync(file).toString("base64"), mimeType: mime });
       } else if (mime.startsWith("audio/") && size <= INLINE_AUDIO_CAP) {
         content.push({ type: "audio", data: fs.readFileSync(file).toString("base64"), mimeType: mime });
@@ -791,7 +822,7 @@ const DRY_SCHEMA = {
 
 export function createGeminiApiServerDef(dataDir: string): McpServerDef {
   const tools = [
-    "generate", "image", "tts", "music", "video", "analyze",
+    "generate", "image", "tts", "music", "video", "analyze", "decide",
     "transcribe", "agent", "files", "models", "voices", "manage",
   ] as const;
 
@@ -819,11 +850,18 @@ export function createGeminiApiServerDef(dataDir: string): McpServerDef {
         model: { type: "string" },
         inputs: INPUTS_SCHEMA,
         aspect_ratio: { type: "string" },
-        image_size: { type: "string" },
+        background: { type: "string", enum: ["auto", "transparent", "opaque"] },
+        image_size: { type: "string", description: "1K, 2K, 4K, 8K, 512, or WxH pixels (e.g. 1800x1350)" },
+        input_resolution: { type: "string", enum: ["low", "medium", "high", "ultra_high"] },
+        mask: { type: "string", description: "Lossless PNG mask (files/<id>, data URI, or public http(s) URL)" },
         output_mime_type: { type: "string" },
         mime_type: { type: "string" },
         previous_interaction_id: { type: "string" },
         raw_response: { type: "boolean" },
+        search: { type: "string", description: "Ground with Google Search: web, image, or web,image" },
+        stdin_text: { type: "string" },
+        task: { type: "string", enum: ["upscale", "svg_layering"] },
+        thinking_level: { type: "string", enum: ["minimal", "medium", "high"] },
         ...DRY_SCHEMA,
       },
     },
@@ -871,6 +909,19 @@ export function createGeminiApiServerDef(dataDir: string): McpServerDef {
         system: { type: "string" },
         stdin_text: { type: "string" },
         output_format: { type: "string", enum: ["pretty", "json", "toon"] },
+        ...DRY_SCHEMA,
+      },
+    },
+    decide: {
+      type: "object",
+      properties: {
+        question: { type: "string", description: "Yes/no question evaluated as questions.q (or omit and pass choices/scores in body)" },
+        inputs: INPUTS_SCHEMA,
+        mime_type: { type: "string" },
+        model: { type: "string" },
+        stdin_text: { type: "string" },
+        output_format: { type: "string", enum: ["pretty", "json", "toon"] },
+        jq: { type: "string" },
         ...DRY_SCHEMA,
       },
     },
@@ -972,6 +1023,7 @@ export function getGeminiApiStatus(dataDir: string): {
   binaryInstalled: boolean;
   binaryPath: string | null;
   version: string | null;
+  targetVersion: string;
   keyCount: number;
 } {
   const bin = geminiApiBinaryPath(dataDir);
@@ -988,6 +1040,7 @@ export function getGeminiApiStatus(dataDir: string): {
     binaryInstalled: Boolean(bin),
     binaryPath: bin,
     version,
+    targetVersion: GEMINI_API_VERSION,
     keyCount: resolveGeminiKeys(cfg.geminiApi.apiKeys).length,
   };
 }
