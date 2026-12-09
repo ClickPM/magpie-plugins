@@ -6,6 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { loadSettings, scrubSecrets } from "../config.ts";
 import type { McpContent, McpServerDef } from "../mcp-http.ts";
 import { storeFile } from "../media-store.ts";
+import { safeFetchPublic, type FetchFn, type LookupFn } from "../safe-fetch.ts";
 
 export const GEMINI_API_VERSION = "v0.6.0";
 const RELEASE_BASE = "https://github.com/google-gemini/gemini-api-cli/releases/download";
@@ -83,6 +84,11 @@ export async function installGeminiApiBinary(dataDir: string): Promise<{ version
 
 // ---- Key pool ------------------------------------------------------------
 
+interface KeyState {
+  key: string;
+  restedUntil: number;
+}
+
 const keyPoolState = new Map<string, number>();
 
 export function resolveGeminiKeys(configKeys: string[]): string[] {
@@ -94,6 +100,7 @@ export function resolveGeminiKeys(configKeys: string[]): string[] {
 export function pickGeminiKey(keys: string[], now = Date.now()): string | null {
   const available = keys.filter((k) => (keyPoolState.get(k) || 0) <= now);
   if (available.length === 0) return null;
+  // Round-robin-ish: pick the key whose rest ended longest ago / never failed.
   available.sort((a, b) => (keyPoolState.get(a) || 0) - (keyPoolState.get(b) || 0));
   return available[0];
 }
@@ -111,27 +118,22 @@ export function resetGeminiKeyPool(): void {
 const INLINE_AUDIO_CAP = 2 * 1024 * 1024;
 const INLINE_IMAGE_CAP = 4 * 1024 * 1024;
 
-function isPrivateHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (h === "localhost" || h === "::1" || h === "[::1]") return true;
-  if (/^127\./.test(h)) return true;
-  if (/^10\./.test(h)) return true;
-  if (/^192\.168\./.test(h)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
-  if (/^169\.254\./.test(h)) return true;
-  if (h === "0.0.0.0" || h === "metadata.google.internal") return true;
-  return false;
-}
-
 const YOUTUBE_RE = /^https:\/\/(www\.)?(youtube\.com\/(watch|shorts)\S*|youtu\.be\/\S+)$/i;
 
-export async function resolveCliInput(input: string, tempDir: string, timeoutMs = 30000): Promise<string> {
+export async function resolveCliInput(
+  input: string,
+  tempDir: string,
+  timeoutMs = 30000,
+  opts?: { lookupFn?: LookupFn; fetchFn?: FetchFn },
+): Promise<string> {
   const value = String(input || "").trim();
   if (!value) throw new Error("empty input");
 
+  // files/<id> URIs reference previously uploaded Gemini Files: pass verbatim.
   if (/^files\/[A-Za-z0-9_\-]+$/.test(value)) {
     return value;
   }
+  // YouTube URLs are fetched server-side by the Gemini API: pass verbatim.
   if (YOUTUBE_RE.test(value)) {
     return value;
   }
@@ -147,11 +149,11 @@ export async function resolveCliInput(input: string, tempDir: string, timeoutMs 
     return file;
   }
   if (/^https?:\/\//i.test(value)) {
-    const u = new URL(value);
-    if (isPrivateHost(u.hostname)) {
-      throw new Error(`input URL host not allowed: ${u.hostname}`);
-    }
-    const res = await fetch(value, { signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
+    const res = await safeFetchPublic(value, {
+      timeoutMs,
+      lookupFn: opts?.lookupFn,
+      fetchFn: opts?.fetchFn,
+    });
     if (!res.ok) throw new Error(`input download HTTP ${res.status}`);
     const mime = (res.headers.get("content-type") || "application/octet-stream").split(";")[0].trim();
     const buf = Buffer.from(await res.arrayBuffer());
@@ -161,6 +163,7 @@ export async function resolveCliInput(input: string, tempDir: string, timeoutMs 
     fs.writeFileSync(file, buf, { mode: 0o600 });
     return file;
   }
+  // Never allow arbitrary local server paths: prevents reading host files.
   throw new Error(`input not allowed (must be files/<id>, YouTube URL, data URI, or public http(s) URL): ${value.slice(0, 60)}`);
 }
 
@@ -188,12 +191,57 @@ function pushBool(args: string[], flag: string, value: unknown): void {
 
 function bodyArg(args: string[], value: unknown): void {
   if (value === undefined || value === null) return;
-  if (typeof value === "string" && value.trim()) {
-    args.push("--body", value.trim());
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    // gemini-api treats `@path` in --body as a local file read; reject non-JSON strings.
+    if (trimmed.startsWith("@")) {
+      throw new Error("body must be inline JSON, not a @file path");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error("body string must be valid JSON");
+    }
+    args.push("--body", JSON.stringify(parsed));
   } else if (typeof value === "object") {
     args.push("--body", JSON.stringify(value));
   }
 }
+
+export function insertFlagsBeforeDoubleDash(argv: string[], extraFlags: string[]): string[] {
+  if (extraFlags.length === 0) return argv.slice();
+  const dd = argv.indexOf("--");
+  if (dd === -1) return [...argv, ...extraFlags];
+  return [...argv.slice(0, dd), ...extraFlags, ...argv.slice(dd)];
+}
+
+const MANAGE_SUBCOMMANDS: Record<string, readonly string[]> = {
+  environments: ["list", "get", "create", "delete", "files"],
+  triggers: ["list", "get", "list-executions", "run", "update", "delete"],
+  whoami: [],
+};
+
+const MANAGE_ALLOWED_FLAGS = new Set([
+  "--all",
+  "--max-pages",
+  "--mode",
+  "--page-size",
+  "--page-token",
+  "--id",
+  "--custom-config",
+  "--env",
+  "--from-environment",
+  "--network",
+  "--sources",
+  "--system-instruction",
+  "--filter",
+  "--display-name",
+  "--status",
+  "--output-format",
+  "--jq",
+]);
 
 export interface BuildArgsResult {
   argv: string[];
@@ -205,6 +253,8 @@ const COMMON_TAIL = (args: string[], a: Record<string, unknown>) => {
   pushBool(args, "--schema", a.schema_only);
 };
 
+// --stdin is a boolean flag telling the CLI to read piped stdin (the text
+// itself is piped by runCli); it does NOT take the text as a value.
 function pushStdin(args: string[], a: Record<string, unknown>): void {
   if (typeof a.stdin_text === "string" && a.stdin_text.length > 0) {
     args.push("--stdin");
@@ -233,10 +283,13 @@ export function buildCliArgs(
     }
   };
 
+  const pushPositional = (value: string) => {
+    argv.push("--", value);
+  };
+
   switch (tool) {
     case "generate": {
       argv.push("generate");
-      if (typeof a.prompt === "string" && a.prompt) argv.push(a.prompt);
       if (model) argv.push("--model", model);
       pushInputs();
       pushIf(argv, "--system", a.system);
@@ -247,15 +300,17 @@ export function buildCliArgs(
         argv.push("--output-format", a.output_format);
       }
       pushIf(argv, "--jq", a.jq);
+      // Unless explicitly requested (or a dry run), force non-streamed output
+      // so stdout is clean JSON/text rather than chunked SSE noise.
       if (a.stream === true) argv.push("--stream");
       else if (a.dry_run !== true && a.schema_only !== true) argv.push("--stream=false");
       bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
+      if (typeof a.prompt === "string" && a.prompt) pushPositional(a.prompt);
       break;
     }
     case "image": {
       argv.push("image");
-      if (typeof a.prompt === "string" && a.prompt) argv.push(a.prompt);
       if (model) argv.push("--model", model);
       pushInputs();
       pushIf(argv, "--aspect-ratio", a.aspect_ratio);
@@ -266,11 +321,11 @@ export function buildCliArgs(
       pushBool(argv, "--raw-response", a.raw_response);
       bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
+      if (typeof a.prompt === "string" && a.prompt) pushPositional(a.prompt);
       break;
     }
     case "tts": {
       argv.push("tts");
-      if (typeof a.text === "string" && a.text) argv.push(a.text);
       pushIf(argv, "--voice", a.voice);
       pushIf(argv, "--voice-prompt", a.voice_prompt);
       pushIf(argv, "--style", a.style);
@@ -278,19 +333,19 @@ export function buildCliArgs(
       if (model) argv.push("--model", model);
       bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
+      if (typeof a.text === "string" && a.text) pushPositional(a.text);
       break;
     }
     case "music": {
       argv.push("music");
-      if (typeof a.prompt === "string" && a.prompt) argv.push(a.prompt);
       if (model) argv.push("--model", model);
       bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
+      if (typeof a.prompt === "string" && a.prompt) pushPositional(a.prompt);
       break;
     }
     case "video": {
       argv.push("video");
-      if (typeof a.prompt === "string" && a.prompt) argv.push(a.prompt);
       if (model) argv.push("--model", model);
       pushInputs();
       pushBool(argv, "--async", a.async);
@@ -303,11 +358,11 @@ export function buildCliArgs(
       else if (typeof a.poll_timeout === "number") argv.push("--poll-timeout", `${Math.floor(a.poll_timeout)}s`);
       bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
+      if (typeof a.prompt === "string" && a.prompt) pushPositional(a.prompt);
       break;
     }
     case "analyze": {
       argv.push("analyze");
-      if (typeof a.question === "string" && a.question) argv.push(a.question);
       pushInputs();
       pushIf(argv, "--mime-type", a.mime_type);
       if (model) argv.push("--model", model);
@@ -317,6 +372,7 @@ export function buildCliArgs(
         argv.push("--output-format", a.output_format);
       }
       COMMON_TAIL(argv, a);
+      if (typeof a.question === "string" && a.question) pushPositional(a.question);
       break;
     }
     case "transcribe": {
@@ -337,14 +393,13 @@ export function buildCliArgs(
       const allowed = ["run", "status", "cancel", "delete-interaction", "create", "list", "get", "delete"];
       if (!allowed.includes(action)) throw new Error(`agent action must be one of ${allowed.join(", ")}`);
       argv.push("agent", action);
-      if (action === "run" && typeof a.input === "string" && a.input.trim()) {
-        argv.push(a.input.trim());
-      } else {
+      if (action !== "run") {
         pushIf(argv, "--input", a.input);
       }
       pushIf(argv, "--id", a.id);
       const hasAgent = typeof a.agent === "string" && a.agent.trim();
       if (hasAgent) argv.push("--agent", a.agent.trim());
+      // --agent and --model are mutually exclusive in `gemini-api agent run`.
       if (!hasAgent && model) argv.push("--model", model);
       pushInputs();
       pushBool(argv, "--background", a.background);
@@ -358,6 +413,10 @@ export function buildCliArgs(
       pushBool(argv, "--all", a.all);
       bodyArg(argv, a.body);
       COMMON_TAIL(argv, a);
+      // For `run` the prompt input is positional; place after `--` so leading dashes cannot inject flags.
+      if (action === "run" && typeof a.input === "string" && a.input.trim()) {
+        pushPositional(a.input.trim());
+      }
       break;
     }
     case "files": {
@@ -365,13 +424,6 @@ export function buildCliArgs(
       const allowed = ["upload", "list", "get", "generated-files-list", "register", "delete"];
       if (!allowed.includes(action)) throw new Error(`files action must be one of ${allowed.join(", ")}`);
       argv.push("files", action);
-      if (action === "upload" && typeof a.file_input === "string" && a.file_input.trim()) {
-        inputsToResolve.push(a.file_input.trim());
-        argv.push(a.file_input.trim());
-      }
-      if ((action === "get" || action === "delete") && typeof a.id === "string" && a.id.trim()) {
-        argv.push(a.id.trim());
-      }
       const displayName = a.display_name ?? a.filename;
       pushIf(argv, "--display-name", displayName);
       pushIf(argv, "--mime-type", a.mime_type);
@@ -384,16 +436,26 @@ export function buildCliArgs(
       }
       pushBool(argv, "--all", a.all);
       COMMON_TAIL(argv, a);
+      // upload takes the file as a positional argument (resolved separately to a temp path).
+      if (action === "upload" && typeof a.file_input === "string" && a.file_input.trim()) {
+        inputsToResolve.push(a.file_input.trim());
+        pushPositional(a.file_input.trim());
+      }
+      // get/delete take the file id positionally.
+      if ((action === "get" || action === "delete") && typeof a.id === "string" && a.id.trim()) {
+        pushPositional(a.id.trim());
+      }
       break;
     }
     case "models": {
       const action = String(a.action || "catalog");
       const allowed = ["catalog", "list", "get"];
       if (!allowed.includes(action)) throw new Error(`models action must be one of ${allowed.join(", ")}`);
+      // The offline catalog is bare `models` with no subcommand.
       if (action === "catalog") argv.push("models");
       else argv.push("models", action);
-      if (action === "get" && typeof a.model === "string" && a.model.trim()) argv.push(a.model.trim());
       pushBool(argv, "--all", a.all);
+      if (action === "get" && typeof a.model === "string" && a.model.trim()) pushPositional(a.model.trim());
       break;
     }
     case "voices": {
@@ -409,32 +471,47 @@ export function buildCliArgs(
     }
     case "manage": {
       const resource = String(a.resource || "");
-      const allowed = ["environments", "triggers", "webhooks", "credentials", "usage", "whoami"];
+      const allowed = ["environments", "triggers", "usage", "whoami"];
       if (!allowed.includes(resource)) throw new Error(`manage resource must be one of ${allowed.join(", ")}`);
+      // `usage` is a top-level flag on the CLI, not a subcommand.
       if (resource === "usage") {
         argv.push("--usage");
         break;
       }
-      const sub = Array.isArray(a.subcommand) ? a.subcommand.map((x) => String(x)) : a.subcommand ? [String(a.subcommand)] : [];
-      const forbidden = /^(auth|login|configure|config|init|setup|shell|exec|eval)$/i;
+      const sub = Array.isArray(a.subcommand)
+        ? a.subcommand.map((x) => String(x).trim()).filter(Boolean)
+        : a.subcommand
+          ? [String(a.subcommand).trim()].filter(Boolean)
+          : [];
+      const allowedSubs = MANAGE_SUBCOMMANDS[resource] ?? [];
+      if (sub.length > 1) {
+        throw new Error(`manage accepts at most one subcommand for ${resource}`);
+      }
       argv.push(resource);
       for (const s of sub) {
-        if (forbidden.test(s) || /[;|&$`<>\\]/.test(s)) {
-          throw new Error(`manage subcommand not allowed: ${s.slice(0, 40)}`);
+        if (!allowedSubs.includes(s)) {
+          throw new Error(`manage subcommand not allowed for ${resource}: ${s.slice(0, 40)}`);
         }
         argv.push(s);
       }
       if (a.flags && typeof a.flags === "object" && !Array.isArray(a.flags)) {
         for (const [k, v] of Object.entries(a.flags as Record<string, unknown>)) {
           if (!/^(?:--)?[a-z][a-z0-9-]*$/i.test(k)) throw new Error(`invalid flag name: ${k}`);
-          const flag = k.startsWith("-") ? k : `--${k}`;
+          const flag = k.startsWith("--") ? k.toLowerCase() : `--${k.replace(/^-+/, "").toLowerCase()}`;
+          if (!MANAGE_ALLOWED_FLAGS.has(flag)) {
+            throw new Error(`manage flag not allowed: ${flag}`);
+          }
           if (v === true) argv.push(flag);
           else if (v === false || v === undefined || v === null) continue;
           else if (Array.isArray(v)) {
-            for (const item of v) argv.push(flag, String(item));
+            for (const item of v) {
+              const sv = String(item);
+              if (sv.startsWith("@")) throw new Error(`flag value cannot reference a file path: ${flag}`);
+              argv.push(flag, sv);
+            }
           } else {
             const sv = String(v);
-            if (/[;|&$`<>\\]/.test(sv)) throw new Error(`flag value contains shell metacharacters: ${flag}`);
+            if (sv.startsWith("@")) throw new Error(`flag value cannot reference a file path: ${flag}`);
             argv.push(flag, sv);
           }
         }
@@ -466,7 +543,7 @@ function runCli(
   cwd?: string,
 ): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(bin, [...argv, "--no-keyring", "--no-interactive"], {
+    const proc = spawn(bin, insertFlagsBeforeDoubleDash(argv, ["--no-keyring", "--no-interactive"]), {
       env: { ...process.env, GEMINI_API_KEY: apiKey },
       stdio: [stdinText ? "pipe" : "ignore", "pipe", "pipe"],
       cwd,
@@ -517,6 +594,7 @@ async function executeGeminiCli(
   const bin = geminiApiBinaryPath(dataDir);
   if (!bin) throw new Error("gemini-api binary not installed (use Control Panel install)");
   const keys = resolveGeminiKeys(cfg.geminiApi.apiKeys);
+  // Keyless offline/preview commands run fine without any configured key.
   const keylessOk =
     args.dry_run === true ||
     args.schema_only === true ||
@@ -529,6 +607,7 @@ async function executeGeminiCli(
   const outDir = path.join(tempDir, "out");
   fs.mkdirSync(outDir, { recursive: true });
   try {
+    // Resolve remote inputs to local temp files before constructing final argv.
     const resolvedInputs = await resolveCliInputs(args.inputs, tempDir);
     let fileInputResolved: string | null = null;
     if (tool === "files" && typeof args.file_input === "string" && args.file_input.trim()) {
@@ -536,6 +615,7 @@ async function executeGeminiCli(
     }
 
     const { argv } = buildCliArgs(tool, args, cfg.geminiApi.defaultModel);
+    // Swap raw inputs for resolved temp paths.
     const finalArgv: string[] = [];
     const rawInputs: string[] = Array.isArray(args.inputs) ? args.inputs.map((x) => String(x)) : [];
     const inputMap = new Map<string, string>();
@@ -551,6 +631,8 @@ async function executeGeminiCli(
         finalArgv.push("-i", inputMap.get(raw) || raw);
         i++;
       } else if (inputMap.has(argv[i])) {
+        // Positional media inputs (e.g. `files upload <path>`) also get swapped
+        // for their resolved temp paths.
         finalArgv.push(inputMap.get(argv[i])!);
       } else {
         finalArgv.push(argv[i]);
@@ -558,12 +640,16 @@ async function executeGeminiCli(
     }
 
     const isMediaTool = tool === "image" || tool === "tts" || tool === "music" || tool === "video";
+    // transcribe writes the transcript to a file and prints only its path.
     const writesOutFiles = isMediaTool || tool === "transcribe";
+    let execArgv = finalArgv;
     if (writesOutFiles && args.dry_run !== true && args.schema_only !== true) {
-      finalArgv.push("--out", outDir);
-      if (tool === "image") finalArgv.push("--output-format", "json");
+      const extra = ["--out", outDir];
+      if (tool === "image") extra.push("--output-format", "json");
+      execArgv = insertFlagsBeforeDoubleDash(finalArgv, extra);
     }
 
+    // Key rotation: retry on 401/403/429 with the next available key.
     let lastError: Error | null = null;
     const effectiveKeys = keys.length > 0 ? keys : [""];
     const maxAttempts = Math.min(effectiveKeys.length, 4);
@@ -574,7 +660,7 @@ async function executeGeminiCli(
       try {
         result = await runCli(
           bin,
-          finalArgv,
+          execArgv,
           key,
           timeoutMs,
           typeof args.stdin_text === "string" ? args.stdin_text : undefined,
@@ -633,6 +719,7 @@ async function buildCliResultContent(
   const textOut = stdout || stderr;
 
   if (tool === "transcribe") {
+    // The CLI prints only the transcript file path; read the real content back.
     let transcriptText = "";
     const stored: Array<Record<string, unknown>> = [];
     try {
@@ -854,7 +941,7 @@ export function createGeminiApiServerDef(dataDir: string): McpServerDef {
     manage: {
       type: "object",
       properties: {
-        resource: { type: "string", enum: ["environments", "triggers", "webhooks", "credentials", "usage", "whoami"] },
+        resource: { type: "string", enum: ["environments", "triggers", "usage", "whoami"] },
         subcommand: { type: ["string", "array"], items: { type: "string" } },
         flags: { type: "object" },
         ...DRY_SCHEMA,

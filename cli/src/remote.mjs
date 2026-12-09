@@ -15,19 +15,6 @@ export function fingerprint(token) {
   return crypto.createHash('sha256').update(token).digest('hex').slice(0, 12);
 }
 
-export function privateIPv4(host) {
-  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
-  if (!m) return false;
-  const [a, b, c, d] = m.slice(1).map(Number);
-  if ([a, b, c, d].some(n => n > 255)) return false;
-  return (
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 127 && b === 0 && c === 0 && d === 1)
-  );
-}
-
 export function defaultConfigDir(override, env = process.env, home = os.homedir()) {
   return path.resolve(override || env.MAGPIE_FLEET_HOME || path.join(home, '.magpie-fleet'));
 }
@@ -46,11 +33,14 @@ export function validateBundle(raw) {
   }
   let u;
   try { u = new URL(raw.fleetUrl); } catch { throw new Error('Invalid bundle: malformed fleetUrl'); }
-  if (u.protocol !== 'http:' || u.username || u.password || u.search || u.hash || !['', '/'].includes(u.pathname)) {
-    throw new Error('Invalid bundle: fleetUrl must be a bare http:// origin');
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error('Invalid bundle: fleetUrl must use https:// (or http:// for loopback only)');
   }
-  if (!privateIPv4(u.hostname)) {
-    throw new Error('Invalid bundle: fleetUrl must be a private IPv4 http URL');
+  if (u.username || u.password || u.search || u.hash || !['', '/'].includes(u.pathname)) {
+    throw new Error('Invalid bundle: fleetUrl must be a bare origin');
+  }
+  if (u.protocol === 'http:' && !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname)) {
+    throw new Error('Invalid bundle: non-loopback fleetUrl must use HTTPS');
   }
   if (typeof raw.token !== 'string' || !TOKEN_RE.test(raw.token)) {
     throw new Error('Invalid bundle: invalid device token');

@@ -5,9 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { parse as parseToml } from 'smol-toml';
 import { parseDocument } from 'yaml';
-import { rollback } from '../src/core.mjs';
+import { parse as parseConfig, rollback } from '../src/core.mjs';
 import { validateBundle, setRemote, showRemote, resolveHostLocalUrl } from '../src/remote.mjs';
 import { mcpTargetFiles, DESKTOP_AUTH_ENV, MCP_REMOTE } from '../src/mcp-targets.mjs';
 import { modelTargetFiles } from '../src/model-targets.mjs';
@@ -86,18 +85,19 @@ function makeEnv(t, platform = 'darwin') {
   return { temp, home, dir, env, mcpFiles, modelFiles };
 }
 
-test('bundle validation enforces private IPv4 http URL, valid device/token, and hides secrets on show', t => {
+test('bundle validation enforces HTTPS for non-loopback Fleet URLs, valid device/token, and hides secrets on show', t => {
   const ctx = makeEnv(t);
-  const valid = { fleetUrl: 'http://192.168.1.100:3431', device: 'laptop', token: 'a'.repeat(43) };
-  assert.equal(validateBundle(valid).fleetUrl, 'http://192.168.1.100:3431');
-  assert.equal(validateBundle({ ...valid, fleetUrl: 'http://10.0.0.5:3431/' }).fleetUrl, 'http://10.0.0.5:3431');
-  assert.equal(validateBundle({ ...valid, fleetUrl: 'http://172.16.1.2:3431' }).fleetUrl, 'http://172.16.1.2:3431');
+  const valid = { fleetUrl: 'https://192.168.1.100:3431', device: 'laptop', token: 'a'.repeat(43) };
+  assert.equal(validateBundle(valid).fleetUrl, 'https://192.168.1.100:3431');
+  assert.equal(validateBundle({ ...valid, fleetUrl: 'https://10.0.0.5:3431/' }).fleetUrl, 'https://10.0.0.5:3431');
+  assert.equal(validateBundle({ ...valid, fleetUrl: 'https://172.16.1.2:3431' }).fleetUrl, 'https://172.16.1.2:3431');
+  assert.equal(validateBundle({ ...valid, fleetUrl: 'https://fleet.example:3431' }).fleetUrl, 'https://fleet.example:3431');
   assert.equal(validateBundle({ ...valid, fleetUrl: 'http://127.0.0.1:3431' }).fleetUrl, 'http://127.0.0.1:3431');
 
-  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'http://8.8.8.8:3431' }), /private IPv4/);
-  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'https://192.168.1.100:3431' }), /bare http/);
-  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'http://fleet.local:3431' }), /private IPv4/);
-  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'http://192.168.1.100:3431/extra' }), /bare http/);
+  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'http://192.168.1.100:3431' }), /HTTPS/);
+  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'http://8.8.8.8:3431' }), /HTTPS/);
+  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'ftp://fleet.example:3431' }), /https/);
+  assert.throws(() => validateBundle({ ...valid, fleetUrl: 'https://fleet.example:3431/extra' }), /bare origin/);
   assert.throws(() => validateBundle({ ...valid, device: 'BAD_NAME' }), /device name/);
   assert.throws(() => validateBundle({ ...valid, token: 'short' }), /token/);
   assert.throws(() => validateBundle({ ...valid, extra: true }), /unexpected field/);
@@ -208,7 +208,7 @@ test('all 9 MCP target writers write single magpie hub entry, preserve user entr
 
   const codexRaw = fs.readFileSync(ctx.mcpFiles.codex, 'utf8');
   assert(codexRaw.includes('\r\n') && !/[^\r]\n/.test(codexRaw), 'CRLF preserved');
-  const codexDoc = parseToml(codexRaw);
+  const codexDoc = parseConfig(codexRaw, 'toml');
   assert.deepEqual(Object.keys(codexDoc.mcp_servers).sort(), ['magpie', 'node_repl']);
   assert.deepEqual(codexDoc.mcp_servers.magpie, {
     url: desired.mcp.url,

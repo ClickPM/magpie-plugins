@@ -7,6 +7,7 @@ import {
 } from "../config.ts";
 import type { McpContent, McpServerDef } from "../mcp-http.ts";
 import { storeBuffer } from "../media-store.ts";
+import { safeFetchPublic, type FetchFn, type LookupFn } from "../safe-fetch.ts";
 
 const INLINE_IMAGE_CAP = 4 * 1024 * 1024;
 
@@ -23,21 +24,10 @@ export function resolveImageModel(input: string | undefined, fallback: string): 
 const QUALITIES = ["low", "medium", "high", "xhigh", "max", "auto"];
 const BACKGROUNDS = ["transparent", "opaque", "auto"];
 
-function isPrivateHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (h === "localhost" || h === "::1" || h === "[::1]") return true;
-  if (/^127\./.test(h)) return true;
-  if (/^10\./.test(h)) return true;
-  if (/^192\.168\./.test(h)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
-  if (/^169\.254\./.test(h)) return true;
-  if (h === "0.0.0.0" || h === "metadata.google.internal") return true;
-  return false;
-}
-
 export async function fetchReferenceImage(
   ref: string,
   timeoutMs: number,
+  opts?: { lookupFn?: LookupFn; fetchFn?: FetchFn },
 ): Promise<{ buf: Buffer; mimeType: string; filename: string }> {
   if (ref.startsWith("data:")) {
     const m = ref.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/is);
@@ -51,13 +41,10 @@ export async function fetchReferenceImage(
   if (!/^https?:\/\//i.test(ref)) {
     throw new Error("reference_images entries must be http(s) URLs or data URIs");
   }
-  const u = new URL(ref);
-  if (isPrivateHost(u.hostname)) {
-    throw new Error(`reference image URL host not allowed: ${u.hostname}`);
-  }
-  const res = await fetch(ref, {
-    signal: AbortSignal.timeout(timeoutMs),
-    redirect: "follow",
+  const res = await safeFetchPublic(ref, {
+    timeoutMs,
+    lookupFn: opts?.lookupFn,
+    fetchFn: opts?.fetchFn,
   });
   if (!res.ok) throw new Error(`reference image download HTTP ${res.status}`);
   const mime = (res.headers.get("content-type") || "image/png").split(";")[0].trim();
@@ -85,20 +72,59 @@ export function detectImageMime(b64: string): string {
   return "image/png";
 }
 
-async function downloadIfUrl(
+export async function downloadIfUrl(
   item: any,
   key: string,
+  gatewayBase: string,
   timeoutMs: number,
+  opts?: { lookupFn?: LookupFn; fetchFn?: FetchFn },
 ): Promise<GeneratedImage | null> {
   if (typeof item?.b64_json === "string" && item.b64_json) {
     const raw = item.b64_json.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "").replace(/\s/g, "");
     return { buf: Buffer.from(raw, "base64"), mimeType: detectImageMime(item.b64_json) };
   }
   if (typeof item?.url === "string" && item.url) {
-    const res = await fetch(item.url, {
-      headers: { Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let targetUrl: URL;
+    let gatewayOrigin = "";
+    try {
+      targetUrl = new URL(item.url);
+    } catch {
+      return null;
+    }
+    if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+      return null;
+    }
+    try {
+      gatewayOrigin = new URL(gatewayBase).origin;
+    } catch {
+      gatewayOrigin = "";
+    }
+
+    const fetchFn: FetchFn = opts?.fetchFn ?? ((input, init) => fetch(input, init));
+    let res: Response;
+    if (gatewayOrigin && targetUrl.origin === gatewayOrigin) {
+      res = await fetchFn(targetUrl.toString(), {
+        headers: { Authorization: `Bearer ${key}` },
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get("location");
+        if (!loc) return null;
+        const nextUrl = new URL(loc, targetUrl).toString();
+        res = await safeFetchPublic(nextUrl, {
+          timeoutMs,
+          lookupFn: opts?.lookupFn,
+          fetchFn: opts?.fetchFn,
+        });
+      }
+    } else {
+      res = await safeFetchPublic(targetUrl.toString(), {
+        timeoutMs,
+        lookupFn: opts?.lookupFn,
+        fetchFn: opts?.fetchFn,
+      });
+    }
     if (!res.ok) return null;
     const mime = (res.headers.get("content-type") || "image/png").split(";")[0].trim();
     return { buf: Buffer.from(await res.arrayBuffer()), mimeType: mime.startsWith("image/") ? mime : "image/png" };
@@ -183,7 +209,7 @@ async function generateImages(
   const resp = await callImagesGenerations(remote.base, remote.key, body, timeoutMs);
   const arr = Array.isArray(resp?.data) ? resp.data : [];
   for (const item of arr) {
-    const img = await downloadIfUrl(item, remote.key, timeoutMs);
+    const img = await downloadIfUrl(item, remote.key, remote.base, timeoutMs);
     if (img) images.push(img);
   }
 
@@ -245,7 +271,7 @@ async function editImages(
   const arr = Array.isArray(resp?.data) ? resp.data : [];
   const images: GeneratedImage[] = [];
   for (const item of arr) {
-    const img = await downloadIfUrl(item, remote.key, timeoutMs);
+    const img = await downloadIfUrl(item, remote.key, remote.base, timeoutMs);
     if (img) images.push(img);
   }
   if (images.length === 0) throw new Error("gateway returned no image data");

@@ -5,8 +5,9 @@ import path from "node:path";
 export const DEFAULT_AGENTS = [
   "claude",
   "claude-desktop",
-  "codex",
   "cursor",
+  "zed",
+  "codex",
   "pi",
   "dsh",
   "antigravity",
@@ -18,12 +19,15 @@ export const AGENT_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 
 export interface FleetConfig {
   port: number;
+  listenLan: boolean;
   dbPath: string;
   adminSockPath: string;
   pageDir: string;
   fleetPublicUrl: string;
   magpieLocalUrl: string;
   magpiePublicUrl: string;
+  tlsCertFile?: string;
+  tlsKeyFile?: string;
   adminKeyFile: string;
   modelKeysFile: string;
   pollIntervalMs: number;
@@ -40,14 +44,18 @@ export interface ModelKeysConfig {
 export function loadConfig(): FleetConfig {
   const defaultHome = process.env.MAGPIE_SERVER_HOME || path.join(os.homedir(), ".magpie-plugins");
   const defaultPageDir = path.resolve(import.meta.dir, "../../../plugins/magpie-fleet-page/page");
+  const port = Number(process.env.FLEET_PORT || "3431");
   return {
-    port: Number(process.env.FLEET_PORT || "3431"),
+    port,
+    listenLan: process.env.FLEET_LISTEN_LAN === "1",
     dbPath: process.env.FLEET_DB || path.join(defaultHome, "fleet", "fleet.db"),
     adminSockPath: process.env.FLEET_ADMIN_SOCK || path.join(defaultHome, "fleet", "admin.sock"),
     pageDir: process.env.FLEET_PAGE_DIR || defaultPageDir,
-    fleetPublicUrl: (process.env.FLEET_PUBLIC_URL || "http://127.0.0.1:3431").replace(/\/+$/, ""),
+    fleetPublicUrl: (process.env.FLEET_PUBLIC_URL || `http://127.0.0.1:${port}`).replace(/\/+$/, ""),
     magpieLocalUrl: (process.env.MAGPIE_LOCAL_URL || "http://127.0.0.1:3425").replace(/\/+$/, ""),
     magpiePublicUrl: (process.env.MAGPIE_PUBLIC_URL || "http://127.0.0.1:3425").replace(/\/+$/, ""),
+    tlsCertFile: process.env.FLEET_TLS_CERT_FILE || undefined,
+    tlsKeyFile: process.env.FLEET_TLS_KEY_FILE || undefined,
     adminKeyFile: process.env.MAGPIE_ADMIN_KEY_FILE || path.join(defaultHome, "magpie-admin-key"),
     modelKeysFile: process.env.MODEL_KEYS_FILE || path.join(defaultHome, "model-keys.json"),
     pollIntervalMs: Number(process.env.LEDGER_POLL_MS || "60000"),

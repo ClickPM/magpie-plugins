@@ -20,6 +20,14 @@ export const equal = (a, b) => stable(a) === stable(b);
 
 export const get = (o, keys) => keys.reduce((v, k) => v?.[k], o);
 
+function plainConfig(value) {
+  if (Array.isArray(value)) return value.map(plainConfig);
+  if (value && typeof value === 'object' && !(value instanceof Date)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, plainConfig(v)]));
+  }
+  return value;
+}
+
 export function read(file) {
   try { return fs.readFileSync(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
@@ -28,7 +36,7 @@ export function parse(text, format) {
   text = text?.toString('utf8').replace(/^\uFEFF/, '') ?? '';
   try {
     if (format === 'text') return text;
-    if (format === 'toml') return parseToml(text);
+    if (format === 'toml') return plainConfig(parseToml(text));
     if (format === 'yaml') {
       const doc = parseDocument(text, { uniqueKeys: true });
       if (doc.errors.length) throw new Error();

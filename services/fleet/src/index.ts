@@ -6,6 +6,7 @@ import {
   DEFAULT_AGENTS,
   DEVICE_NAME_RE,
   loadConfig,
+  type FleetConfig,
 } from "./config.ts";
 import {
   getAgentKeys,
@@ -20,12 +21,6 @@ import { LedgerPoller } from "./ledger.ts";
 import { MagpieAdminClient } from "./magpie-admin.ts";
 import { computeDesiredVersion, ModelCatalogService, type DesiredPayload } from "./models.ts";
 import { buildOverview, queryReports, queryRequests } from "./overview.ts";
-
-const cfg = loadConfig();
-const db = openFleetDb(cfg.dbPath);
-const magpieAdmin = new MagpieAdminClient(cfg);
-const modelsSvc = new ModelCatalogService(cfg);
-const poller = new LedgerPoller(db, cfg);
 
 function sha256Hex(input: string): string {
   return crypto.createHash("sha256").update(input).digest("hex");
@@ -61,6 +56,27 @@ function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, 
     },
   });
 }
+
+function isJsonContentType(req: Request): boolean {
+  const ct = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  return ct === "application/json";
+}
+
+function hasBrowserFetchHeaders(req: Request): boolean {
+  return Boolean(
+    req.headers.get("origin") !== null ||
+      req.headers.get("sec-fetch-site") !== null ||
+      req.headers.get("sec-fetch-mode") !== null ||
+      req.headers.get("sec-fetch-dest") !== null,
+  );
+}
+
+export function createFleetApp(cfgOverride?: Partial<FleetConfig>) {
+  const cfg: FleetConfig = { ...loadConfig(), ...(cfgOverride || {}) };
+  const db = openFleetDb(cfg.dbPath);
+  const magpieAdmin = new MagpieAdminClient(cfg);
+  const modelsSvc = new ModelCatalogService(cfg);
+  const poller = new LedgerPoller(db, cfg);
 
 function authenticateDevice(req: Request): DeviceRow | null {
   const auth = req.headers.get("authorization") || "";
@@ -250,18 +266,6 @@ async function handleAdminRevokeDevice(name: string): Promise<Response> {
       warnings.push(`${k.magpie_key_name}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  // Also sweep any stray keys matching "<name>/*" in magpie.
-  try {
-    const all = await magpieAdmin.listKeys();
-    const prefix = `${name}/`;
-    for (const mk of all) {
-      if (mk.name.startsWith(prefix)) {
-        await magpieAdmin.removeKey(mk.id).catch(() => {});
-      }
-    }
-  } catch (err) {
-    warnings.push(`sweep: ${err instanceof Error ? err.message : String(err)}`);
-  }
 
   db.query("DELETE FROM devices WHERE name = ?").run(name);
   return jsonResponse({
@@ -404,7 +408,7 @@ function serveDashboardStatic(pathname: string): Response {
   return new Response(bytes, { status: 200, headers });
 }
 
-async function handleRequest(req: Request, isTrustedLocal: boolean): Promise<Response> {
+async function handleRequest(req: Request, isTrustedLocal: boolean, viaAdminSocket = false): Promise<Response> {
   const url = new URL(req.url);
   const p = url.pathname;
 
@@ -455,13 +459,19 @@ async function handleRequest(req: Request, isTrustedLocal: boolean): Promise<Res
     return jsonResponse({ error: "Not Found" }, 404, ui);
   }
 
-  // Admin endpoints: strictly loopback / Unix socket only.
+  // Admin endpoints: strictly Unix domain socket only (never exposed on TCP).
   if (p.startsWith("/api/admin/")) {
-    if (!isTrustedLocal) return jsonResponse({ error: "Forbidden (admin local only)" }, 403);
+    if (!viaAdminSocket) return jsonResponse({ error: "Not Found" }, 404);
+    if (hasBrowserFetchHeaders(req)) {
+      return jsonResponse({ error: "Forbidden browser request on admin socket" }, 403);
+    }
     if (p === "/api/admin/devices" && req.method === "GET") {
       return handleAdminListDevices();
     }
     if (p === "/api/admin/devices" && req.method === "POST") {
+      if (!isJsonContentType(req)) {
+        return jsonResponse({ error: "Content-Type must be application/json" }, 415);
+      }
       return await handleAdminAddDevice(req);
     }
     const bundleMatch = p.match(/^\/api\/admin\/devices\/([a-z][a-z0-9-]{0,31})\/bundle$/);
@@ -484,50 +494,103 @@ async function handleRequest(req: Request, isTrustedLocal: boolean): Promise<Res
   return jsonResponse({ error: "Not Found" }, 404);
 }
 
-const tcpServer = Bun.serve({
-  hostname: "0.0.0.0",
-  port: cfg.port,
-  fetch(req, server) {
-    const peer = server.requestIP(req)?.address;
-    return handleRequest(req, isLoopbackIp(peer));
-  },
-});
-
-let unixServer: ReturnType<typeof Bun.serve> | null = null;
-if (cfg.adminSockPath) {
-  fs.mkdirSync(path.dirname(cfg.adminSockPath), { recursive: true });
-  try {
-    fs.unlinkSync(cfg.adminSockPath);
-  } catch {}
-  unixServer = Bun.serve({
-    unix: cfg.adminSockPath,
-    fetch(req) {
-      return handleRequest(req, true);
+  return {
+    cfg,
+    db,
+    poller,
+    handleRequest,
+    close() {
+      poller.stop();
+      db.close();
     },
-  });
-  try {
-    fs.chmodSync(cfg.adminSockPath, 0o600);
-  } catch {}
+  };
 }
 
-poller.start();
+if (import.meta.main) {
+  const app = createFleetApp();
+  const { cfg, poller } = app;
+  const loopbackHost = (host: string) =>
+    host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  const hasTls = Boolean(cfg.tlsCertFile && cfg.tlsKeyFile);
 
-console.log(
-  `magpie-fleet listening on 0.0.0.0:${cfg.port}${cfg.adminSockPath ? ` and unix:${cfg.adminSockPath}` : ""}`,
-);
+  let tls: { cert: string; key: string } | undefined;
+  if (Boolean(cfg.tlsCertFile) !== Boolean(cfg.tlsKeyFile)) {
+    app.close();
+    throw new Error("FLEET_TLS_CERT_FILE and FLEET_TLS_KEY_FILE must be configured together");
+  }
+  if (cfg.listenLan) {
+    if (!hasTls) {
+      app.close();
+      throw new Error("FLEET_LISTEN_LAN=1 requires TLS (FLEET_TLS_CERT_FILE + FLEET_TLS_KEY_FILE)");
+    }
+    const fleet = new URL(cfg.fleetPublicUrl);
+    const magpie = new URL(cfg.magpiePublicUrl);
+    if (fleet.protocol !== "https:" || loopbackHost(fleet.hostname)) {
+      app.close();
+      throw new Error("FLEET_LISTEN_LAN=1 requires non-loopback https:// FLEET_PUBLIC_URL");
+    }
+    if (magpie.protocol !== "https:" || loopbackHost(magpie.hostname)) {
+      app.close();
+      throw new Error("FLEET_LISTEN_LAN=1 requires non-loopback https:// MAGPIE_PUBLIC_URL");
+    }
+  }
+  if (hasTls) {
+    tls = {
+      cert: fs.readFileSync(cfg.tlsCertFile!, "utf8"),
+      key: fs.readFileSync(cfg.tlsKeyFile!, "utf8"),
+    };
+  }
 
-function shutdown() {
-  poller.stop();
-  tcpServer.stop(true);
-  unixServer?.stop(true);
+  const hostname = cfg.listenLan ? "0.0.0.0" : "127.0.0.1";
+  const tcpServer = Bun.serve({
+    hostname,
+    port: cfg.port,
+    ...(tls ? { tls } : {}),
+    fetch(req, server) {
+      const peer = server.requestIP(req)?.address;
+      return app.handleRequest(req, isLoopbackIp(peer), false);
+    },
+  });
+  if (!process.env.FLEET_PUBLIC_URL) {
+    cfg.fleetPublicUrl = `${tls ? "https" : "http"}://127.0.0.1:${tcpServer.port}`;
+  }
+
+  let unixServer: ReturnType<typeof Bun.serve> | null = null;
   if (cfg.adminSockPath) {
+    fs.mkdirSync(path.dirname(cfg.adminSockPath), { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(path.dirname(cfg.adminSockPath), 0o700); } catch {}
     try {
       fs.unlinkSync(cfg.adminSockPath);
     } catch {}
+    unixServer = Bun.serve({
+      unix: cfg.adminSockPath,
+      fetch(req) {
+        return app.handleRequest(req, true, true);
+      },
+    });
+    try {
+      fs.chmodSync(cfg.adminSockPath, 0o600);
+    } catch {}
   }
-  db.close();
-  process.exit(0);
-}
 
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+  poller.start();
+
+  console.log(
+    `magpie-fleet listening on ${hostname}:${tcpServer.port}${cfg.adminSockPath ? ` and unix:${cfg.adminSockPath}` : ""}`,
+  );
+
+  function shutdown() {
+    tcpServer.stop(true);
+    unixServer?.stop(true);
+    if (cfg.adminSockPath) {
+      try {
+        fs.unlinkSync(cfg.adminSockPath);
+      } catch {}
+    }
+    app.close();
+    process.exit(0);
+  }
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}

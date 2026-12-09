@@ -39,12 +39,14 @@ import * as tier2Agy from "../src/search/tier2-agy.ts";
 import { buildPerplexityPayload, parsePerplexityResponse } from "../src/search/tier3-perplexity.ts";
 import {
   buildCliArgs,
+  insertFlagsBeforeDoubleDash,
   pickGeminiKey,
   resetGeminiKeyPool,
   resolveCliInput,
   restGeminiKey,
 } from "../src/gemini-api/index.ts";
-import { detectImageMime, resolveImageModel } from "../src/image/index.ts";
+import { detectImageMime, downloadIfUrl, fetchReferenceImage, resolveImageModel } from "../src/image/index.ts";
+import { assertPublicUrl, isPrivateIp, safeFetchPublic } from "../src/safe-fetch.ts";
 import { handleRequest } from "../src/index.ts";
 
 let tmpDir: string;
@@ -692,7 +694,7 @@ describe("gemini-api", () => {
     const run = buildCliArgs("agent", { action: "run", input: "research this", agent: "deep-research-preview-04-2026" }, "gemini-default").argv;
     expect(run[0]).toBe("agent");
     expect(run[1]).toBe("run");
-    expect(run[2]).toBe("research this");
+    expect(run.slice(-2)).toEqual(["--", "research this"]);
     expect(run).toEqual(expect.arrayContaining(["--agent", "deep-research-preview-04-2026"]));
     expect(run).not.toContain("--model");
     expect(run).not.toContain("gemini-default");
@@ -708,15 +710,15 @@ describe("gemini-api", () => {
     const up = buildCliArgs("files", { action: "upload", file_input: "data:image/png;base64,aa", display_name: "x.png", wait: true }, "").argv;
     expect(up[0]).toBe("files");
     expect(up[1]).toBe("upload");
-    expect(up[2]).toBe("data:image/png;base64,aa");
+    expect(up.slice(-2)).toEqual(["--", "data:image/png;base64,aa"]);
     expect(up).toEqual(expect.arrayContaining(["--display-name", "x.png", "--wait"]));
     expect(up).not.toContain("-i");
     expect(buildCliArgs("files", { action: "upload", file_input: "data:image/png;base64,aa", filename: "y.png" }, "").argv)
       .toEqual(expect.arrayContaining(["--display-name", "y.png"]));
     const get = buildCliArgs("files", { action: "get", id: "files/abc" }, "").argv;
-    expect(get).toEqual(["files", "get", "files/abc"]);
+    expect(get).toEqual(["files", "get", "--", "files/abc"]);
     const del = buildCliArgs("files", { action: "delete", id: "files/abc" }, "").argv;
-    expect(del).toEqual(["files", "delete", "files/abc"]);
+    expect(del).toEqual(["files", "delete", "--", "files/abc"]);
     const reg = buildCliArgs("files", { action: "register", uris: ["gs://a", "gs://b"] }, "").argv;
     expect(reg).toEqual(expect.arrayContaining(["--uris", JSON.stringify(["gs://a", "gs://b"])]));
     const regSingle = buildCliArgs("files", { action: "register", uri: "gs://a" }, "").argv;
@@ -729,22 +731,35 @@ describe("gemini-api", () => {
     expect(buildCliArgs("models", {}, "").argv).toEqual(["models"]);
     expect(buildCliArgs("models", { action: "list" }, "").argv).toEqual(["models", "list"]);
     expect(buildCliArgs("models", { action: "get", model: "gemini-2.5-pro" }, "").argv)
-      .toEqual(["models", "get", "gemini-2.5-pro"]);
+      .toEqual(["models", "get", "--", "gemini-2.5-pro"]);
     expect(buildCliArgs("voices", { action: "list", all: true }, "").argv)
       .toEqual(expect.arrayContaining(["voices", "list", "--all"]));
   });
 
-  test("buildCliArgs: manage validates resource allowlist, usage is top-level --usage flag", () => {
+  test("buildCliArgs: manage validates resource/subcommand/flag allowlists and drops credentials/webhooks", () => {
     const ok = buildCliArgs("manage", { resource: "whoami" }, "").argv;
     expect(ok).toEqual(["whoami"]);
     const usage = buildCliArgs("manage", { resource: "usage" }, "").argv;
     expect(usage).toEqual(["--usage"]);
-    const creds = buildCliArgs("manage", { resource: "credentials", subcommand: "list", flags: { detailed: true } }, "").argv;
-    expect(creds).toEqual(expect.arrayContaining(["credentials", "list", "--detailed"]));
+    const envs = buildCliArgs("manage", { resource: "environments", subcommand: "list", flags: { all: true, "page-size": 20 } }, "").argv;
+    expect(envs).toEqual(["environments", "list", "--all", "--page-size", "20"]);
     expect(() => buildCliArgs("manage", { resource: "auth" }, "")).toThrow(/resource/);
-    expect(() => buildCliArgs("manage", { resource: "credentials", subcommand: "show; rm -rf /" }, "")).toThrow(/not allowed/);
-    expect(() => buildCliArgs("manage", { resource: "credentials", subcommand: "configure" }, "")).toThrow(/not allowed/);
-    expect(() => buildCliArgs("manage", { resource: "credentials", flags: { x: "$(evil)" } }, "")).toThrow(/metachar/);
+    expect(() => buildCliArgs("manage", { resource: "credentials", subcommand: "list" }, "")).toThrow(/resource/);
+    expect(() => buildCliArgs("manage", { resource: "webhooks", subcommand: "list" }, "")).toThrow(/resource/);
+    expect(() => buildCliArgs("manage", { resource: "environments", subcommand: "connect" }, "")).toThrow(/not allowed/);
+    expect(() => buildCliArgs("manage", { resource: "environments", subcommand: "list", flags: { output: "/tmp/pwn" } }, "")).toThrow(/not allowed/);
+    expect(() => buildCliArgs("manage", { resource: "environments", subcommand: "list", flags: { "from-file": "/etc/passwd" } }, "")).toThrow(/not allowed/);
+    expect(() => buildCliArgs("manage", { resource: "environments", subcommand: "create", body: "@/etc/passwd" }, "")).toThrow(/@file/);
+  });
+
+  test("buildCliArgs: protects leading-dash positionals with -- and inserts runtime flags before --", () => {
+    const gen = buildCliArgs("generate", { prompt: "-i=/etc/passwd", model: "gemini-2.5-flash" }, "").argv;
+    expect(gen.slice(-2)).toEqual(["--", "-i=/etc/passwd"]);
+    const withRuntime = insertFlagsBeforeDoubleDash(gen, ["--no-keyring", "--no-interactive"]);
+    expect(withRuntime.slice(-4)).toEqual(["--no-keyring", "--no-interactive", "--", "-i=/etc/passwd"]);
+    const img = buildCliArgs("image", { prompt: "--out=/tmp/evil" }, "gemini-nano-banana-2.1").argv;
+    expect(img.slice(-2)).toEqual(["--", "--out=/tmp/evil"]);
+    expect(() => buildCliArgs("generate", { prompt: "ok", body: "@/etc/passwd" }, "")).toThrow(/@file/);
   });
 
   test("buildCliArgs: unknown tool rejected", () => {
@@ -1039,5 +1054,103 @@ describe("gemini-api keyless offline behavior", () => {
     ]));
     const transcribe = buildCliArgs("transcribe", { inputs: ["files/x"], mime_type: "audio/mpeg" }, "").argv;
     expect(transcribe).toEqual(expect.arrayContaining(["--mime-type", "audio/mpeg"]));
+  });
+});
+
+describe("SSRF guard and origin-scoped image download", () => {
+  test("isPrivateIp rejects IPv4-mapped IPv6, loopback, ULA, CGNAT, and NAT64 private addresses", () => {
+    for (const bad of [
+      "127.0.0.1",
+      "10.0.0.1",
+      "172.16.5.1",
+      "192.168.1.100",
+      "169.254.169.254",
+      "100.64.0.1",
+      "::1",
+      "::",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:192.168.1.1",
+      "64:ff9b::127.0.0.1",
+      "fc00::1",
+      "fe80::1",
+      "2002:7f00:0001::1",
+    ]) {
+      expect(isPrivateIp(bad)).toBe(true);
+    }
+    expect(isPrivateIp("8.8.8.8")).toBe(false);
+    expect(isPrivateIp("2606:4700:4700::1111")).toBe(false);
+  });
+
+  test("fetchReferenceImage and resolveCliInput reject IPv4-mapped IPv6, DNS-private, and redirect-to-private URLs", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "magpie-ssrf-"));
+    try {
+      await expect(fetchReferenceImage("http://[::ffff:127.0.0.1]:8080/r.png", 5000)).rejects.toThrow(/not allowed/);
+      await expect(fetchReferenceImage("http://[::ffff:7f00:1]:8080/r.png", 5000)).rejects.toThrow(/not allowed/);
+      await expect(resolveCliInput("http://[::ffff:7f00:1]:8080/x.bin", dir, 5000)).rejects.toThrow(/not allowed/);
+
+      const privateLookup = async () => [{ address: "127.0.0.1", family: 4 }];
+      await expect(assertPublicUrl("https://rebind.example/img.png", privateLookup)).rejects.toThrow(/private address/);
+
+      const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+      let fetchCalls = 0;
+      const redirectFetch = async () => {
+        fetchCalls++;
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://[::ffff:127.0.0.1]:3425/secret" },
+        });
+      };
+      await expect(
+        safeFetchPublic("https://cdn.example/start.png", {
+          lookupFn: publicLookup,
+          fetchFn: redirectFetch,
+        }),
+      ).rejects.toThrow(/not allowed/);
+      expect(fetchCalls).toBe(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("downloadIfUrl sends gateway Bearer key only to gateway origin, never to external hosts", async () => {
+    const seen: Array<{ url: string; auth: string | null }> = [];
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    const fakeFetch = async (input: string, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      seen.push({ url: input, auth: h.get("authorization") });
+      return new Response(fakePng, { status: 200, headers: { "Content-Type": "image/png" } });
+    };
+
+    const ext = await downloadIfUrl(
+      { url: "https://cdn.other.example/out.png" },
+      "sk-super-secret",
+      "https://gw.example.com",
+      5000,
+      { lookupFn: publicLookup, fetchFn: fakeFetch },
+    );
+    expect(ext).not.toBeNull();
+    expect(seen[0]).toEqual({ url: "https://cdn.other.example/out.png", auth: null });
+
+    const same = await downloadIfUrl(
+      { url: "https://gw.example.com/files/out.png" },
+      "sk-super-secret",
+      "https://gw.example.com",
+      5000,
+      { lookupFn: publicLookup, fetchFn: fakeFetch },
+    );
+    expect(same).not.toBeNull();
+    expect(seen[1]).toEqual({ url: "https://gw.example.com/files/out.png", auth: "Bearer sk-super-secret" });
+
+    await expect(
+      downloadIfUrl(
+        { url: "http://127.0.0.1:3425/leak" },
+        "sk-super-secret",
+        "https://gw.example.com",
+        5000,
+        { lookupFn: publicLookup, fetchFn: fakeFetch },
+      ),
+    ).rejects.toThrow(/not allowed/);
   });
 });
